@@ -33,6 +33,15 @@ Copia la cartella `custom_components/nuvola` in `/config/custom_components/nuvol
 **Impostazioni → Dispositivi e servizi → Aggiungi integrazione → Nuvola Madisoft**, poi inserisci
 username e password. Se l'account ha più studenti, scegli quali aggiungere.
 
+### Compiti, bacheche e lezioni
+
+- **Compiti**. L'orizzonte si può impostare da 14 a 90 giorni nelle opzioni (predefinito 14). Il calendario Scadenze e compiti mantiene il proprio identificativo. Il sensore Compiti prossima consegna raggruppa i compiti della prima data futura con consegne.
+- **Bacheche**. Il dispositivo Famiglia mostra documenti, non letti e adesioni con scadenza. Il registro può indicare che un'adesione è richiesta senza indicare se è già stata espressa. Le entità evento Novità segnalano le nuove voci rilevate dopo il primo aggiornamento.
+- **Lezioni**. Lezioni di oggi e Lezioni recenti leggono il registro degli argomenti, con data, materia e orario quando riportati da Nuvola. Per conoscere in anticipo le materie serve l'orario ufficiale della classe.
+- **Accesso**. Si usa il login dell'app con rinnovo della sessione quando disponibile, con il login web come alternativa. Se le credenziali vengono rifiutate, Home Assistant può chiedere di reinserirle.
+
+Queste funzioni riprendono codice con licenza MIT da [Home-Assistant-Nuvola di andker87](https://github.com/andker87/Home-Assistant-Nuvola/tree/v0.8.1).
+
 ## Limiti noti
 
 - Non è supportata la verifica a due passaggi (OTP) né l'accesso con SPID.

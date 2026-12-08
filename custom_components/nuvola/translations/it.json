@@ -15,6 +15,13 @@
         "data": {
           "student_ids": "Studenti"
         }
+      },
+      "reauth_confirm": {
+        "title": "Password Nuvola da aggiornare",
+        "description": "Nuvola ha rifiutato la password salvata per **{username}**: probabilmente è scaduta o è stata cambiata. Se Nuvola te lo chiede, cambiala prima sul sito, poi inserisci qui la nuova password.",
+        "data": {
+          "password": "Nuova password"
+        }
       }
     },
     "error": {
@@ -24,6 +31,9 @@
       "too_many_students": "Puoi selezionare da 1 a 5 studenti.",
       "unknown": "Errore inatteso.",
       "login_failed": "Login non completato: {detail}"
+    },
+    "abort": {
+      "reauth_successful": "Password aggiornata: l'integrazione riparte con i nuovi dati di accesso."
     }
   },
   "options": {
@@ -32,7 +42,9 @@
         "title": "Studenti Nuvola",
         "description": "Modifica gli studenti collegati a questa integrazione. Sono supportati al massimo 5 studenti.",
         "data": {
-          "student_ids": "Studenti"
+          "student_ids": "Studenti",
+          "homework_days": "Giorni di compiti da mostrare",
+          "board_documents": "Documenti di bacheca da mostrare"
         }
       }
     }

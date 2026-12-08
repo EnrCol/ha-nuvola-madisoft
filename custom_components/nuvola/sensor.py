@@ -4,10 +4,13 @@ import re
 from typing import Any
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
+from homeassistant.core import callback
+from homeassistant.util import dt as dt_util
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
 from .coordinator import NuvolaCoordinator
+from .entity import NuvolaFamilyEntity
 
 
 def _device_info(coordinator):
@@ -212,6 +215,68 @@ def _payments_attrs(data):
     }
 
 
+def _next_homework(data):
+    today = dt_util.now().date().isoformat()
+    upcoming = [item for item in data["homework"] if item["_date"] > today]
+    if not upcoming:
+        return []
+    next_day = upcoming[0]["_date"]
+    return [item for item in upcoming if item["_date"] == next_day]
+
+
+def _lessons_today(data):
+    today = dt_util.now().date().isoformat()
+    return [item for item in data["lessons"] if item["data"] == today]
+
+
+def _lessons_today_attrs(data):
+    today = dt_util.now().date().isoformat()
+    return {
+        "elenco": _lessons_today(data),
+        "riepilogo": [item for item in data["lessons_summary"] if item["data"] == today],
+    }
+
+
+def _doc_active(doc) -> bool:
+    archived = doc.get("archiviato_il")
+    return not (archived and archived <= dt_util.now().date().isoformat())
+
+
+def _docs_unread(data):
+    return [d for d in data.get("all_documents", []) if d["letto"] is False and _doc_active(d)]
+
+
+def _docs_adhesions(data):
+    """Documenti con adesione richiesta e scadenza non passata (Nuvola non dice se già data)."""
+    today = dt_util.now().date().isoformat()
+    return [
+        d
+        for d in data.get("all_documents", [])
+        if d["adesione_richiesta"]
+        and d["scadenza_adesione"]
+        and d["scadenza_adesione"] >= today
+        and _doc_active(d)
+    ]
+
+
+
+class NuvolaFamilySensor(NuvolaFamilyEntity, SensorEntity):
+    _unrecorded_attributes = frozenset({"elenco"})
+
+    def __init__(self, family, entry_id, key, name, icon, value_fn, attrs_fn):
+        super().__init__(family, entry_id, key)
+        self._attr_name, self._attr_icon = name, icon
+        self._value_fn, self._attrs_fn = value_fn, attrs_fn
+
+    @property
+    def native_value(self):
+        return self._value_fn(self.coordinator.data)
+
+    @property
+    def extra_state_attributes(self):
+        return self._attrs_fn(self.coordinator.data)
+
+
 async def async_setup_entry(hass, entry, async_add_entities):
     runtime = entry.runtime_data
     entities = []
@@ -305,6 +370,20 @@ async def async_setup_entry(hass, entry, async_add_entities):
                 _homework_attrs,
             ),
             NuvolaSensor(
+                coordinator, "homework_next_due", "Compiti prossima consegna", "mdi:calendar-clock",
+                lambda d: len(_next_homework(d)),
+                lambda d: _homework_attrs({"homework": _next_homework(d)}),
+            ),
+            NuvolaSensor(
+                coordinator, "lessons_today", "Lezioni di oggi", "mdi:school-outline",
+                lambda d: len(_lessons_today(d)), _lessons_today_attrs,
+            ),
+            NuvolaSensor(
+                coordinator, "lessons_recent", "Lezioni recenti", "mdi:history",
+                lambda d: len(d["lessons"]),
+                lambda d: {"elenco": d["lessons"], "riepilogo": d["lessons_summary"]},
+            ),
+            NuvolaSensor(
                 coordinator,
                 "events",
                 "Eventi",
@@ -324,3 +403,30 @@ async def async_setup_entry(hass, entry, async_add_entities):
         )
 
     async_add_entities(entities)
+
+    family = runtime.family
+    added = False
+
+    @callback
+    def add_family() -> None:
+        nonlocal added
+        if added or not family.data or not family.data.get("boards"):
+            return
+        added = True
+        async_add_entities([
+            NuvolaFamilySensor(
+                family, entry.entry_id, "board_unread", "Bacheca: documenti non letti", "mdi:email-alert-outline",
+                lambda d: len(_docs_unread(d)), lambda d: {"elenco": _docs_unread(d)},
+            ),
+            NuvolaFamilySensor(
+                family, entry.entry_id, "board_adhesions", "Bacheca: adesioni in scadenza", "mdi:clipboard-clock-outline",
+                lambda d: len(_docs_adhesions(d)), lambda d: {"elenco": _docs_adhesions(d)},
+            ),
+            NuvolaFamilySensor(
+                family, entry.entry_id, "board_documents", "Bacheca: documenti", "mdi:bulletin-board",
+                lambda d: d["total"], lambda d: {"bacheche": d["boards"], "elenco": d["documents"]},
+            ),
+        ])
+
+    add_family()
+    entry.async_on_unload(family.async_add_listener(add_family))

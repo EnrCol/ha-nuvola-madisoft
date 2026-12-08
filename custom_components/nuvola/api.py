@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import re
+import time
+from datetime import date
 from html import unescape
 from html.parser import HTMLParser
 from typing import Any
@@ -15,6 +18,19 @@ from .const import API_BASE, BASE_URL, REQUEST_TIMEOUT
 
 
 _LOGGER = logging.getLogger(__name__)
+
+# L'app ufficiale usa okhttp: lo stesso User-Agent evita trattamenti diversi.
+APP_HEADERS = {"User-Agent": "okhttp/4.9.2", "Accept": "application/json"}
+# Campi richiesti per i documenti delle bacheche (Nuvola risponde solo a quelli elencati).
+BOARD_DOCUMENT_FIELDS = (
+    "id,adesioneRichiesta,dataScadenzaAdesione,metadata{isRead},oggetto,nomeVoceTitolario,"
+    "dataPubblicazione,dataArchiviazione,numeroRegistro,dataNumeroRegistro"
+)
+# Il JWT dura 30 minuti; lo si rinnova con un minuto di anticipo.
+DEFAULT_TOKEN_LIFETIME = 29 * 60
+TOKEN_MARGIN = 60
+
+
 
 
 _SCHEMA_FIELDS: dict[str, tuple[str, ...]] = {
@@ -69,6 +85,9 @@ class NuvolaApi:
         self.password = password
         self.session: ClientSession | None = None
         self.jwt: str | None = None
+        self._jwt_expires_at = 0.0
+        self._refresh_token: str | None = None
+        self._method: str | None = None
         self._login_lock = asyncio.Lock()
 
     async def _ensure_session(self) -> ClientSession:
@@ -314,199 +333,306 @@ class NuvolaApi:
         )
 
     async def login(self) -> None:
-        """Login via Nuvola's Keycloak flow, then retrieve the API JWT."""
+        """Esegue un nuovo login completo, provando entrambi i metodi."""
         async with self._login_lock:
-            # OIDC state is bound to the session cookies.
-            await self.close()
-            session = await self._ensure_session()
-            html_headers = {
-                "Accept": "text/html,application/xhtml+xml",
-            }
+            await self._login_unlocked()
 
+    async def _ensure_token(self, rejected: str | None = None) -> None:
+        """Garantisce un JWT valido. `rejected` è un JWT appena rifiutato con 401."""
+        async with self._login_lock:
+            if rejected is not None:
+                if self.jwt and self.jwt != rejected:
+                    return  # un'altra richiesta ha già rinnovato il token
+                self.jwt = None
+            elif self.jwt and time.time() < self._jwt_expires_at - TOKEN_MARGIN:
+                return
+
+            if self._refresh_token and await self._refresh():
+                return
+            await self._login_unlocked()
+
+    async def _login_unlocked(self) -> None:
+        methods = {"app": self._login_app, "web": self._login_web}
+        order = ["web", "app"] if self._method == "web" else ["app", "web"]
+        failures: dict[str, Exception] = {}
+
+        for name in order:
             try:
-                candidates = [
-                    BASE_URL + "/login",
-                    BASE_URL + "/connect/authentication-service",
-                ]
-                form = None
-                diagnostics = ""
-                tried: list[str] = []
-                index = 0
+                await methods[name]()
+            except (NuvolaAuthError, NuvolaApiError) as err:
+                _LOGGER.debug("Login %s non riuscito: %s", name, err)
+                failures[name] = err
+                continue
 
-                while index < len(candidates) and index < 6:
-                    url = candidates[index]
-                    index += 1
+            if name != self._method:
+                _LOGGER.info("Accesso a Nuvola riuscito con il login %s", name)
+            self._method = name
+            return
 
-                    async with session.get(
-                        url,
-                        headers=html_headers,
-                    ) as resp:
-                        page = await resp.text()
-                        login_url = str(resp.url)
+        self._clear_tokens()
+        if all(isinstance(err, NuvolaInvalidCredentials) for err in failures.values()):
+            raise NuvolaInvalidCredentials("Username o password non validi.")
+        if not any(isinstance(err, NuvolaAuthError) for err in failures.values()):
+            raise NuvolaApiError("Nuvola non raggiungibile durante l'autenticazione.")
+        raise NuvolaAuthError("; ".join(f"login {name}: {err}" for name, err in failures.items()))
 
-                        # Log only the host and path: OIDC URLs may contain
-                        # temporary state or session parameters.
-                        _LOGGER.debug(
-                            "login step %s: HTTP %s, URL finale=%s%s",
-                            urlparse(url).path,
-                            resp.status,
-                            urlparse(login_url).netloc,
-                            urlparse(login_url).path,
-                        )
-                        tried.append(
-                            f"{resp.status} "
-                            f"{urlparse(login_url).netloc}"
-                            f"{urlparse(login_url).path}"
-                        )
+    async def _login_app(self) -> None:
+        """Login come l'app ufficiale: restituisce JWT e refresh token."""
+        session = await self._ensure_session()
+        try:
+            async with session.post(
+                API_BASE + "/login",
+                json={"username": self.username, "password": self.password},
+                headers=APP_HEADERS,
+            ) as resp:
+                if resp.status in (400, 401):
+                    raise NuvolaInvalidCredentials(f"credenziali rifiutate (HTTP {resp.status})")
+                if resp.status >= 400:
+                    raise NuvolaAuthError(f"HTTP {resp.status}")
+                data = await resp.json(content_type=None)
+        except NuvolaAuthError:
+            raise
+        except Exception as err:
+            raise NuvolaApiError(f"errore di rete ({type(err).__name__})") from err
 
-                        if resp.status >= 400:
-                            continue
+        refresh = data.get("refreshToken") if isinstance(data, dict) else None
+        self._set_tokens(self._token(data), refresh)
 
-                    form = self._login_form(
-                        page,
-                        login_url,
-                        allow_username_only=True,
-                    )
-                    if form is not None:
-                        break
+    async def _refresh(self) -> bool:
+        """Rinnova il JWT con il refresh token. False se non è possibile."""
+        session = await self._ensure_session()
+        try:
+            async with session.post(
+                API_BASE + "/refresh-token",
+                # La risposta del login usa refreshToken, la richiesta refresh_token.
+                json={"refresh_token": self._refresh_token},
+                headers=APP_HEADERS,
+            ) as resp:
+                if resp.status >= 400:
+                    _LOGGER.debug("Rinnovo del token rifiutato (HTTP %s)", resp.status)
+                    self._clear_tokens()
+                    return False
+                data = await resp.json(content_type=None)
+            refresh = data.get("refreshToken") if isinstance(data, dict) else None
+            self._set_tokens(self._token(data), refresh or self._refresh_token)
+        except Exception as err:  # noqa: BLE001 - si ripiega sul login completo
+            _LOGGER.debug("Rinnovo del token non riuscito: %s", type(err).__name__)
+            self._clear_tokens()
+            return False
+        return True
 
-                    diagnostics = self._describe_page(page, login_url)
+    def _set_tokens(self, jwt: str, refresh_token: str | None) -> None:
+        self.jwt = jwt
+        self._refresh_token = refresh_token
+        self._jwt_expires_at = self._jwt_expiry(jwt)
 
-                    # Find a link that starts the OIDC flow.
-                    for href in re.findall(
-                        r"""href=["']([^"']*(?:/connect/|openid-connect/auth)[^"']*)["']""",
-                        page,
-                    ):
-                        link = urljoin(login_url, unescape(href))
-                        if link not in candidates:
-                            candidates.insert(index, link)
+    def _clear_tokens(self) -> None:
+        self.jwt = None
+        self._refresh_token = None
+        self._jwt_expires_at = 0.0
 
-                if form is None:
-                    raise NuvolaAuthError(
-                        "Form di login non trovato (provato: "
-                        + "; ".join(tried)
-                        + f"). Ultima pagina, {diagnostics}."
-                    )
+    @staticmethod
+    def _jwt_expiry(jwt: str) -> float:
+        """Scadenza letta dal campo exp del JWT (senza verificarne la firma)."""
+        try:
+            payload = jwt.split(".")[1]
+            payload += "=" * (-len(payload) % 4)
+            return float(json.loads(base64.urlsafe_b64decode(payload))["exp"])
+        except (IndexError, KeyError, TypeError, ValueError):
+            return time.time() + DEFAULT_TOKEN_LIFETIME
 
-                action, fields, user_key, pass_key = form
+    async def _login_web(self) -> None:
+        # OIDC state is bound to the session cookies.
+        await self.close()
+        session = await self._ensure_session()
+        html_headers = {
+            "Accept": "text/html,application/xhtml+xml",
+        }
 
-                # Submit the Keycloak form, allowing username-first flows.
-                submitted_password = False
-                reached_nuvola = False
+        try:
+            candidates = [
+                BASE_URL + "/login",
+                BASE_URL + "/connect/authentication-service",
+            ]
+            form = None
+            diagnostics = ""
+            tried: list[str] = []
+            index = 0
 
-                for _step in range(4):
-                    payload = dict(fields)
+            while index < len(candidates) and index < 6:
+                url = candidates[index]
+                index += 1
 
-                    if user_key:
-                        payload[user_key] = self.username
-
-                    if pass_key:
-                        payload[pass_key] = self.password
-                        submitted_password = True
-
-                    async with session.post(
-                        action,
-                        data=payload,
-                        headers=html_headers,
-                    ) as resp:
-                        body = await resp.text()
-                        final_url = str(resp.url)
-
-                        _LOGGER.debug(
-                            "invio form (campi=%s): HTTP %s, URL finale=%s%s",
-                            sorted(payload),
-                            resp.status,
-                            urlparse(final_url).netloc,
-                            urlparse(final_url).path,
-                        )
-
-                        if (
-                            urlparse(final_url).netloc
-                            == urlparse(BASE_URL).netloc
-                        ):
-                            if resp.status >= 400:
-                                raise NuvolaAuthError(
-                                    "Ritorno da Keycloak fallito "
-                                    f"(HTTP {resp.status})."
-                                )
-                            reached_nuvola = True
-                            break
-
-                    if 'name="otp"' in body:
-                        raise NuvolaAuthError(
-                            "Nuvola richiede un codice OTP "
-                            "(non supportato)."
-                        )
-
-                    next_form = self._login_form(
-                        body,
-                        final_url,
-                        allow_username_only=True,
-                    )
-                    if next_form is None:
-                        raise NuvolaAuthError(
-                            "Keycloak richiede un passaggio aggiuntivo: "
-                            + self._describe_page(body, final_url)
-                            + "."
-                        )
-
-                    action, fields, user_key, pass_key = next_form
-
-                    if pass_key and submitted_password:
-                        raise NuvolaInvalidCredentials(
-                            "Username o password non validi."
-                        )
-
-                    if not pass_key and user_key:
-                        raise NuvolaInvalidCredentials(
-                            "Username non riconosciuto o non valido."
-                        )
-
-                if not reached_nuvola:
-                    raise NuvolaAuthError(
-                        "Troppi passaggi di login su Keycloak."
-                    )
-
-                # Exchange the authenticated web session for the API JWT.
                 async with session.get(
-                    API_BASE + "/login-from-web",
-                    headers={"Accept": "application/json"},
+                    url,
+                    headers=html_headers,
                 ) as resp:
-                    _LOGGER.debug(
-                        "login-from-web: HTTP %s, Content-Type=%s",
-                        resp.status,
-                        resp.headers.get("Content-Type"),
-                    )
+                    page = await resp.text()
+                    login_url = str(resp.url)
 
-                    if resp.status in (401, 403):
-                        raise NuvolaAuthError(
-                            "login-from-web: sessione non autorizzata "
-                            f"(HTTP {resp.status})."
-                        )
+                    # Log only the host and path: OIDC URLs may contain
+                    # temporary state or session parameters.
+                    _LOGGER.debug(
+                        "login step %s: HTTP %s, URL finale=%s%s",
+                        urlparse(url).path,
+                        resp.status,
+                        urlparse(login_url).netloc,
+                        urlparse(login_url).path,
+                    )
+                    tried.append(
+                        f"{resp.status} "
+                        f"{urlparse(login_url).netloc}"
+                        f"{urlparse(login_url).path}"
+                    )
 
                     if resp.status >= 400:
-                        raise NuvolaAuthError(
-                            f"login-from-web: HTTP {resp.status}."
-                        )
+                        continue
 
-                    raw = (await resp.text()).strip()
-                    try:
-                        data = json.loads(raw)
-                    except ValueError:
-                        data = raw
+                form = self._login_form(
+                    page,
+                    login_url,
+                    allow_username_only=True,
+                )
+                if form is not None:
+                    break
 
-                self.jwt = self._token(data)
+                diagnostics = self._describe_page(page, login_url)
 
-            except NuvolaAuthError as err:
-                _LOGGER.warning("Login Nuvola fallito: %s", err)
-                self.jwt = None
-                raise
-            except Exception as err:
-                self.jwt = None
-                raise NuvolaApiError(
-                    "Errore di rete durante l'autenticazione "
-                    f"({type(err).__name__})."
-                ) from err
+                # Find a link that starts the OIDC flow.
+                for href in re.findall(
+                    r"""href=["']([^"']*(?:/connect/|openid-connect/auth)[^"']*)["']""",
+                    page,
+                ):
+                    link = urljoin(login_url, unescape(href))
+                    if link not in candidates:
+                        candidates.insert(index, link)
+
+            if form is None:
+                raise NuvolaAuthError(
+                    "Form di login non trovato (provato: "
+                    + "; ".join(tried)
+                    + f"). Ultima pagina, {diagnostics}."
+                )
+
+            action, fields, user_key, pass_key = form
+
+            # Submit the Keycloak form, allowing username-first flows.
+            submitted_password = False
+            reached_nuvola = False
+
+            for _step in range(4):
+                payload = dict(fields)
+
+                if user_key:
+                    payload[user_key] = self.username
+
+                if pass_key:
+                    payload[pass_key] = self.password
+                    submitted_password = True
+
+                async with session.post(
+                    action,
+                    data=payload,
+                    headers=html_headers,
+                ) as resp:
+                    body = await resp.text()
+                    final_url = str(resp.url)
+
+                    _LOGGER.debug(
+                        "invio form (campi=%s): HTTP %s, URL finale=%s%s",
+                        sorted(payload),
+                        resp.status,
+                        urlparse(final_url).netloc,
+                        urlparse(final_url).path,
+                    )
+
+                    if (
+                        urlparse(final_url).netloc
+                        == urlparse(BASE_URL).netloc
+                    ):
+                        if resp.status >= 400:
+                            raise NuvolaAuthError(
+                                "Ritorno da Keycloak fallito "
+                                f"(HTTP {resp.status})."
+                            )
+                        reached_nuvola = True
+                        break
+
+                if 'name="otp"' in body:
+                    raise NuvolaAuthError(
+                        "Nuvola richiede un codice OTP "
+                        "(non supportato)."
+                    )
+
+                next_form = self._login_form(
+                    body,
+                    final_url,
+                    allow_username_only=True,
+                )
+                if next_form is None:
+                    raise NuvolaAuthError(
+                        "Keycloak richiede un passaggio aggiuntivo: "
+                        + self._describe_page(body, final_url)
+                        + "."
+                    )
+
+                action, fields, user_key, pass_key = next_form
+
+                if pass_key and submitted_password:
+                    raise NuvolaInvalidCredentials(
+                        "Username o password non validi."
+                    )
+
+                if not pass_key and user_key:
+                    raise NuvolaInvalidCredentials(
+                        "Username non riconosciuto o non valido."
+                    )
+
+            if not reached_nuvola:
+                raise NuvolaAuthError(
+                    "Troppi passaggi di login su Keycloak."
+                )
+
+            # Exchange the authenticated web session for the API JWT.
+            async with session.get(
+                API_BASE + "/login-from-web",
+                headers={"Accept": "application/json"},
+            ) as resp:
+                _LOGGER.debug(
+                    "login-from-web: HTTP %s, Content-Type=%s",
+                    resp.status,
+                    resp.headers.get("Content-Type"),
+                )
+
+                if resp.status in (401, 403):
+                    raise NuvolaAuthError(
+                        "login-from-web: sessione non autorizzata "
+                        f"(HTTP {resp.status})."
+                    )
+
+                if resp.status >= 400:
+                    raise NuvolaAuthError(
+                        f"login-from-web: HTTP {resp.status}."
+                    )
+
+                raw = (await resp.text()).strip()
+                try:
+                    data = json.loads(raw)
+                except ValueError:
+                    data = raw
+
+            self._set_tokens(self._token(data), None)
+
+        except NuvolaAuthError as err:
+            _LOGGER.debug("Login web Nuvola fallito: %s", type(err).__name__)
+            self.jwt = None
+            raise
+        except Exception as err:
+            self.jwt = None
+            raise NuvolaApiError(
+                "Errore di rete durante l'autenticazione "
+                f"({type(err).__name__})."
+            ) from err
 
     @staticmethod
     def _safe_endpoint(path: str) -> str:
@@ -602,11 +728,11 @@ class NuvolaApi:
         params: dict[str, Any] | None = None,
         retry_auth: bool = True,
     ) -> Any:
-        if not self.jwt:
-            await self.login()
+        await self._ensure_token()
+        jwt = self.jwt
 
         session = await self._ensure_session()
-        headers = {"Authorization": f"Bearer {self.jwt}"}
+        headers = {"Authorization": f"Bearer {jwt}"}
         safe_endpoint = self._safe_endpoint(path)
         diagnostic_section = (
             self._diagnostic_section(path)
@@ -629,8 +755,7 @@ class NuvolaApi:
                     )
 
                 if resp.status == 401 and retry_auth:
-                    self.jwt = None
-                    await self.login()
+                    await self._ensure_token(rejected=jwt)
                     return await self._request(
                         method,
                         path,
@@ -684,6 +809,49 @@ class NuvolaApi:
                 return [value]
 
         return []
+
+    @classmethod
+    def page(cls, payload: Any) -> tuple[list[dict[str, Any]], int | None]:
+        """Legge le risposte {count, data} (bacheche): (elementi, totale)."""
+        if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+            count = payload.get("count")
+            items = [item for item in payload["data"] if isinstance(item, dict)]
+            return items, count if isinstance(count, int) else None
+        return cls.values(payload), None
+
+    async def get_boards(self, student_id: int) -> list[dict[str, Any]]:
+        items, _ = self.page(
+            await self._request(
+                "GET",
+                "/bacheche-digitali",
+                params={
+                    "contextAlunno": student_id,
+                    # Senza "fields" Nuvola risponde con un elenco vuoto.
+                    "fields": "id,nome",
+                    "metadata": "count",
+                    "limit": 25,
+                    "enumSerializationMethod": "object",
+                },
+            )
+        )
+        return items
+
+    async def get_board_documents(
+        self, student_id: int, board_id: int, limit: int, offset: int = 0
+    ) -> tuple[list[dict[str, Any]], int | None]:
+        params: dict[str, Any] = {
+            "contextAlunno": student_id,
+            "fields": BOARD_DOCUMENT_FIELDS,
+            "metadata": "count",
+            "limit": limit,
+            "orderBy[id]": "desc",
+            "enumSerializationMethod": "object",
+        }
+        if offset:
+            params["offset"] = offset
+        return self.page(
+            await self._request("GET", f"/bacheche-digitali/{board_id}/documenti", params=params)
+        )
 
     async def get_students(self) -> list[dict[str, Any]]:
         return self.values(await self._request("GET", "/alunni"))
@@ -745,6 +913,18 @@ class NuvolaApi:
 
         return 0
 
+    async def get_homework_range(
+        self, student_id: int, start: date, end: date
+    ) -> list[dict[str, Any]]:
+        """Compiti con consegna tra due date, estremi inclusi (al massimo 16 giorni)."""
+        return self.values(
+            await self._request(
+                "GET",
+                f"/alunno/{student_id}/compito/elenco/{start:%d-%m-%Y}/{end:%d-%m-%Y}",
+                params={"contextAlunno": student_id},
+            )
+        )
+
     async def get_homework(
         self,
         student_id: int,
@@ -767,6 +947,18 @@ class NuvolaApi:
             await self._request(
                 "GET",
                 f"/alunno/{student_id}/{endpoint}",
+                params={"contextAlunno": student_id},
+            )
+        )
+
+    async def get_lessons_range(
+        self, student_id: int, start: date, end: date
+    ) -> list[dict[str, Any]]:
+        """Argomenti delle lezioni tra due date, estremi inclusi (al massimo 16 giorni)."""
+        return self.values(
+            await self._request(
+                "GET",
+                f"/alunno/{student_id}/argomento-lezione/elenco/{start:%d-%m-%Y}/{end:%d-%m-%Y}",
                 params={"contextAlunno": student_id},
             )
         )

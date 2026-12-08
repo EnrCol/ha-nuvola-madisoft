@@ -1,12 +1,14 @@
 {
   "domain": "nuvola",
   "name": "Nuvola Madisoft",
-  "codeowners": ["@Manu-Nat"],
+  "codeowners": [
+    "@Manu-Nat"
+  ],
   "config_flow": true,
-  "documentation": "https://github.com/Manu-Nat/ha-nuvola-madisoft",
+  "documentation": "https://github.com/EnrCol/ha-nuvola-madisoft",
   "integration_type": "service",
   "iot_class": "cloud_polling",
-  "issue_tracker": "https://github.com/Manu-Nat/ha-nuvola-madisoft/issues",
+  "issue_tracker": "https://github.com/EnrCol/ha-nuvola-madisoft/issues",
   "requirements": [],
-  "version": "1.3.0"
+  "version": "1.4.0-beta.1"
 }

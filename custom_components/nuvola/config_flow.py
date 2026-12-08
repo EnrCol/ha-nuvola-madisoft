@@ -14,10 +14,18 @@ from .api import (
     NuvolaInvalidCredentials,
 )
 from .const import (
+    CONF_BOARD_DOCUMENTS,
+    CONF_HOMEWORK_DAYS,
     CONF_PASSWORD,
     CONF_STUDENT_IDS,
     CONF_USERNAME,
+    DEFAULT_BOARD_DOCUMENTS,
+    DEFAULT_HOMEWORK_DAYS,
     DOMAIN,
+    MAX_BOARD_DOCUMENTS,
+    MAX_HOMEWORK_DAYS,
+    MIN_BOARD_DOCUMENTS,
+    MIN_HOMEWORK_DAYS,
     MAX_STUDENTS,
 )
 
@@ -118,6 +126,43 @@ class NuvolaConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             description_placeholders={"max_students": str(MAX_STUDENTS)},
         )
 
+    async def async_step_reauth(self, entry_data):
+        """Nuvola ha rifiutato la password salvata (scaduta o cambiata)."""
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(self, user_input=None):
+        entry = self._get_reauth_entry()
+        username = entry.data[CONF_USERNAME]
+        errors: dict[str, str] = {}
+        placeholders = {"username": username, "detail": ""}
+
+        if user_input:
+            api = NuvolaApi(self.hass, username, user_input[CONF_PASSWORD])
+            try:
+                await api.login()
+            except NuvolaInvalidCredentials:
+                errors["base"] = "invalid_auth"
+            except NuvolaAuthError as err:
+                errors["base"] = "login_failed"
+                placeholders["detail"] = str(err)
+            except NuvolaApiError:
+                errors["base"] = "cannot_connect"
+            except Exception:
+                errors["base"] = "unknown"
+            else:
+                return self.async_update_reload_and_abort(
+                    entry, data_updates={CONF_PASSWORD: user_input[CONF_PASSWORD]}
+                )
+            finally:
+                await api.close()
+
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=vol.Schema({vol.Required(CONF_PASSWORD): vol.All(str, vol.Length(min=1))}),
+            errors=errors,
+            description_placeholders=placeholders,
+        )
+
     def _student_options(self) -> list[dict[str, str]]:
         return [
             {"value": str(student["id"]), "label": self._student_name(student)}
@@ -182,15 +227,21 @@ class NuvolaOptionsFlow(config_entries.OptionsFlow):
             if not 1 <= len(student_ids) <= MAX_STUDENTS:
                 errors["base"] = "too_many_students"
             else:
+                new_options = {
+                    **self.config_entry.options,
+                    CONF_HOMEWORK_DAYS: user_input[CONF_HOMEWORK_DAYS],
+                    CONF_BOARD_DOCUMENTS: user_input[CONF_BOARD_DOCUMENTS],
+                }
                 self.hass.config_entries.async_update_entry(
                     self.config_entry,
                     data={
                         **self.config_entry.data,
                         CONF_STUDENT_IDS: student_ids,
                     },
+                    options=new_options,
                 )
                 await self.hass.config_entries.async_reload(self.config_entry.entry_id)
-                return self.async_create_entry(title="")
+                return self.async_create_entry(title="", data=new_options)
 
         options = [
             {
@@ -214,7 +265,15 @@ class NuvolaOptionsFlow(config_entries.OptionsFlow):
                             multiple=True,
                             mode=selector.SelectSelectorMode.LIST,
                         )
-                    )
+                    ),
+                    vol.Required(
+                        CONF_HOMEWORK_DAYS,
+                        default=self.config_entry.options.get(CONF_HOMEWORK_DAYS, DEFAULT_HOMEWORK_DAYS),
+                    ): vol.All(vol.Coerce(int), vol.Range(min=MIN_HOMEWORK_DAYS, max=MAX_HOMEWORK_DAYS)),
+                    vol.Required(
+                        CONF_BOARD_DOCUMENTS,
+                        default=self.config_entry.options.get(CONF_BOARD_DOCUMENTS, DEFAULT_BOARD_DOCUMENTS),
+                    ): vol.All(vol.Coerce(int), vol.Range(min=MIN_BOARD_DOCUMENTS, max=MAX_BOARD_DOCUMENTS)),
                 }
             ),
             errors=errors,
